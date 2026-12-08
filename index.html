@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AI чат</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;height:100vh;height:100dvh;display:flex;flex-direction:column;background:#0f1115;color:#e8e8ea;font:16px/1.5 system-ui,sans-serif}
+header{display:flex;gap:8px;padding:10px;border-bottom:1px solid #262a33}
+header b{flex:1;align-self:center}
+button,input,select,textarea{font:inherit;color:inherit;background:#191c23;border:1px solid #2c313c;border-radius:10px;padding:8px 12px}
+button{cursor:pointer}
+#settings{padding:10px;display:grid;gap:8px;border-bottom:1px solid #262a33;max-height:60vh;overflow:auto}
+#settings[hidden]{display:none}
+#chat{flex:1;overflow:auto;padding:12px;display:flex;flex-direction:column;gap:10px}
+.msg{max-width:min(720px,92%);padding:10px 14px;border-radius:14px;white-space:pre-wrap;overflow-wrap:anywhere;background:#191c23}
+.user{align-self:flex-end;background:#2b4bd8}
+.error{background:#5a1e24}
+form{display:flex;gap:8px;padding:10px;border-top:1px solid #262a33}
+textarea{flex:1;resize:none;min-width:0}
+small{color:#9aa0aa}
+</style>
+</head>
+<body>
+<header><b>AI чат</b><button id="toggle">⚙️</button><button id="clear">Новый чат</button></header>
+<div id="settings">
+  <select id="provider">
+    <option value="https://openrouter.ai/api/v1">OpenRouter</option>
+    <option value="https://generativelanguage.googleapis.com/v1beta/openai">Google Gemini</option>
+    <option value="https://api.groq.com/openai/v1">Groq</option>
+    <option value="https://api.openai.com/v1">OpenAI</option>
+    <option value="https://api.deepseek.com/v1">DeepSeek</option>
+    <option value="https://api.anthropic.com/v1">Anthropic (Claude)</option>
+    <option value="">Свой адрес</option>
+  </select>
+  <input id="base" placeholder="Base URL">
+  <input id="key" type="password" placeholder="API ключ" autocomplete="off">
+  <input id="model" list="models" placeholder="Название модели">
+  <datalist id="models"></datalist>
+  <button id="load">Загрузить список моделей</button>
+  <input id="system" placeholder="Системный промпт (необязательно)">
+  <small id="status">Настройки и ключ сохраняются в этом браузере. Не отправляй никому файл вместе с вписанным в код ключом.</small>
+</div>
+<div id="chat"></div>
+<form id="form">
+  <textarea id="input" rows="2" placeholder="Сообщение..."></textarea>
+  <button id="send">➤</button>
+</form>
+<script>
+const $ = id => document.getElementById(id);
+const fields = ['provider','base','key','model','system'];
+let history = [], controller = null;
+
+let saved = {};
+try { saved = JSON.parse(localStorage.getItem('aichat')) || {}; } catch {}
+fields.forEach(f => { if (saved[f] !== undefined) $(f).value = saved[f]; });
+if (!$('base').value) $('base').value = $('provider').value;
+if (saved.key) $('settings').hidden = true;
+
+function save() {
+  try { localStorage.setItem('aichat', JSON.stringify(Object.fromEntries(fields.map(f => [f, $(f).value])))); } catch {}
+}
+fields.forEach(f => $(f).addEventListener('input', save));
+$('provider').onchange = () => {
+  $('base').value = $('provider').value;
+  $('model').value = ''; $('key').value = ''; $('models').replaceChildren();
+  save();
+};
+$('toggle').onclick = () => $('settings').hidden = !$('settings').hidden;
+$('clear').onclick = () => { controller?.abort(); history = []; $('chat').replaceChildren(); };
+
+const url = path => $('base').value.trim().replace(/\/+$/, '') + path;
+function headers() {
+  const key = $('key').value.trim();
+  const h = { 'Content-Type': 'application/json', Authorization: 'Bearer ' + key };
+  if (url('').includes('api.anthropic.com')) {
+    delete h.Authorization;
+    Object.assign(h, { 'x-api-key': key, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' });
+  }
+  return h;
+}
+
+$('load').onclick = async () => {
+  $('status').textContent = 'Загружаю...';
+  try {
+    const r = await fetch(url('/models'), { headers: headers() });
+    if (!r.ok) throw new Error(r.status + ' ' + await r.text());
+    const list = (await r.json()).data || [];
+    $('models').replaceChildren(...list.map(m => new Option(m.id.replace(/^models\//, ''))));
+    $('status').textContent = 'Моделей: ' + list.length + '. Очисти поле модели и нажми на него, чтобы выбрать.';
+  } catch (e) { $('status').textContent = 'Ошибка: ' + e.message; }
+};
+
+function add(role, text) {
+  const d = document.createElement('div');
+  d.className = 'msg ' + role;
+  d.textContent = text;
+  $('chat').append(d);
+  $('chat').scrollTop = $('chat').scrollHeight;
+  return d;
+}
+
+async function send() {
+  if (controller) { controller.abort(); return; }
+  const text = $('input').value.trim();
+  if (!text) return;
+  if (!$('base').value || !$('key').value || !$('model').value) {
+    $('settings').hidden = false;
+    $('status').textContent = 'Заполни адрес, ключ и модель.';
+    return;
+  }
+  $('input').value = '';
+  add('user', text);
+  const bubble = add('bot', '…');
+  const messages = [...history, { role: 'user', content: text }];
+  const system = $('system').value.trim();
+  if (system) messages.unshift({ role: 'system', content: system });
+  const ctl = controller = new AbortController();
+  $('send').textContent = '■';
+  let answer = '';
+  try {
+    const r = await fetch(url('/chat/completions'), {
+      method: 'POST', headers: headers(), signal: ctl.signal,
+      body: JSON.stringify({ model: $('model').value.trim(), messages, stream: true })
+    });
+    if (!r.ok) throw new Error(r.status + ' ' + await r.text());
+    const reader = r.body.getReader(), decoder = new TextDecoder();
+    let buffer = '';
+    while (true) {
+      const { done, value } = await reader.read();
+      buffer += done ? '\n' : decoder.decode(value, { stream: true });
+      const lines = buffer.split('\n');
+      buffer = lines.pop();
+      for (const line of lines) {
+        if (!line.startsWith('data:')) continue;
+        const data = line.slice(5).trim();
+        if (data === '[DONE]') continue;
+        const json = JSON.parse(data);
+        if (json.error) throw new Error(json.error.message);
+        answer += json.choices?.[0]?.delta?.content || '';
+        const c = $('chat'), atBottom = c.scrollHeight - c.scrollTop - c.clientHeight < 60;
+        bubble.textContent = answer || '…';
+        if (atBottom) c.scrollTop = c.scrollHeight;
+      }
+      if (done) break;
+    }
+    if (!answer) bubble.textContent = '(пустой ответ)';
+  } catch (e) {
+    if (e.name !== 'AbortError') add('error', 'Ошибка: ' + e.message);
+    if (!answer) bubble.remove();
+  }
+  if (answer) history.push({ role: 'user', content: text }, { role: 'assistant', content: answer });
+  controller = null;
+  $('send').textContent = '➤';
+}
+
+$('form').onsubmit = e => { e.preventDefault(); send(); };
+$('input').onkeydown = e => {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && matchMedia('(pointer:fine)').matches) {
+    e.preventDefault(); if (!controller) send();
+  }
+};
+</script>
+</body>
+</html>
